@@ -1151,6 +1151,21 @@ class Config:
     # 09-22 LONG_PUT, 10-16 LONG_CALL). WIDE 11:30 rejected: 2 red days.
     momentum_early_gate_until:     str   = "10:30"
     momentum_wide_or_gate_until:   str   = "12:30"
+    # Unbanked-debit bootstrap: allow DECLINING IV (CRUSHING still refused),
+    # as _bootstrap_momentum_refusal's docstring intends. 47-day replay
+    # (gate B, 10 lots): ₹440,498 16/0 → ₹462,768 16/0; only 10-30 changes
+    # (call 11:16 +₹36,993 vs 11:20 +₹14,722). Adds no new long days.
+    momentum_boot_allow_iv_declining: bool = False
+    # DAY_TREND_LANE: when the momentum stack refuses a long and the broad
+    # session trend (session_trend.py: move from the open >= 1.0 expected
+    # daily moves, on the right side of TWAP) turned UP/DOWN within the last
+    # DAY_TREND_LANE_FRESH_MIN minutes, open a long in that direction on a
+    # flat book with no long yet today. Execution checks (fixed lots, reward
+    # /risk, money cap, minutes-to-hard-exit) still apply. Experimental.
+    day_trend_lane:                bool  = False
+    day_trend_lane_fresh_min:      int   = 10
+    day_trend_lane_last_entry:     str   = "13:40"
+    day_trend_lane_first_entry:    str   = "09:45"
     # Continuation clips allowed after banked winners (see _momentum_gate).
     momentum_reload_after_win:     int   = 1
     momentum_min_minutes_left:     int   = 60
@@ -2102,6 +2117,11 @@ def load_config(env_file: Path = ENV_FILE) -> Config:
         green_press_risk_banked_frac=max(_get_float(env, "GREEN_PRESS_RISK_BANKED_FRAC", 0.0), 0.0),
         momentum_early_gate_until=str(env.get("MOMENTUM_EARLY_GATE_UNTIL", "10:30") or "10:30").strip(),
         momentum_wide_or_gate_until=str(env.get("MOMENTUM_WIDE_OR_GATE_UNTIL", "12:30") or "12:30").strip(),
+        momentum_boot_allow_iv_declining=_get_bool(env, "MOMENTUM_BOOT_ALLOW_IV_DECLINING", False),
+        day_trend_lane=_get_bool(env, "DAY_TREND_LANE", False),
+        day_trend_lane_fresh_min=max(_get_int(env, "DAY_TREND_LANE_FRESH_MIN", 10), 1),
+        day_trend_lane_last_entry=str(env.get("DAY_TREND_LANE_LAST_ENTRY", "13:40") or "13:40").strip(),
+        day_trend_lane_first_entry=str(env.get("DAY_TREND_LANE_FIRST_ENTRY", "09:45") or "09:45").strip(),
         unbanked_debit_risk_rs=max(_get_float(env, "UNBANKED_DEBIT_RISK_RS", 0.0), 0.0),
         momentum_spot_stop_pct=min(max(_get_float(env, "MOMENTUM_SPOT_STOP_PCT", 0.0033), 0.0), 0.02),
         momentum_reload_after_win=min(max(_get_int(env, "MOMENTUM_RELOAD_AFTER_WIN", 1), 0), 3),

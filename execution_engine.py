@@ -1895,33 +1895,17 @@ class ExecutionEngine:
             _fixed_long >= 1
             and str(params.get("strategy_name") or "") in ("LONG_CALL", "LONG_PUT")
         ):
-            # The daily-loss rules may not shrink a fixed-size long, so they
-            # refuse it instead: no entry inside the soft-limit zone, and no
-            # entry whose full fixed size would breach the projected cap.
+            # The daily-loss rules may not shrink a fixed-size long, so inside
+            # the soft-limit zone they refuse it instead. The projected-cap
+            # refusal ("fixed lots would breach the daily loss cap") was
+            # removed 2026-11-20 at the user's request: a fixed-size long now
+            # enters at full size even when its worst case exceeds the 10%
+            # projected daily-loss cap. The hard daily-loss limit (Check 1)
+            # and the soft-zone refusal below still apply.
             if size_adj < 1.0:
                 return "NO_GO", {
                     "reason": "long_fixed_lots_refused_soft_daily_loss_zone"
                 }
-            try:
-                _eng_lots = max(1, int(params.get("final_lots", 1) or 1))
-            except (TypeError, ValueError):
-                _eng_lots = 1
-            _per_lot_loss = (
-                trade_max_loss / float(_eng_lots) if trade_max_loss > 0
-                else float(params.get("max_loss_per_lot", 0) or 0)
-            )
-            if _per_lot_loss > 0:
-                _proj_fixed = (
-                    daily_loss + _per_lot_loss * _fixed_long
-                ) / current_cap
-                if _proj_fixed > max_projected:
-                    return "NO_GO", {
-                        "reason": (
-                            f"long_fixed_lots_{_fixed_long}_would_breach_daily_"
-                            f"loss_cap_{_proj_fixed*100:.1f}pct_gt_"
-                            f"{max_projected*100:.1f}pct"
-                        )
-                    }
             if final_lots != _fixed_long:
                 self.logger.info(
                     f"LONG_FIXED_LOTS: execution sizing {final_lots} → {_fixed_long}"
@@ -2571,6 +2555,7 @@ class ExecutionEngine:
         2. Execute entry if validation passes
         Returns position_id or None.
         """
+        self.last_entry_block = None   # read by main.py's readings board
         if decision.get("action") != "ENTER":
             return None
 
@@ -2587,12 +2572,14 @@ class ExecutionEngine:
             and _sname not in ("LONG_CALL", "LONG_PUT")
         ):
             self.logger.info(f"ENTER_SKIPPED:long_only_mode:{_sname}")
+            self.last_entry_block = f"long_only_credit_not_tradeable:{_sname}"
             return None
 
         go, result = self.validate_pre_trade(decision["params"], signals)
 
         if go != "GO":
             reason = result.get("reason", "unknown")
+            self.last_entry_block = str(reason)
             print_section("PRE-TRADE VALIDATION: NO_GO")
             print(f"  Reason: {reason}")
             self.logger.warning(f"ENTER_BLOCKED:pre_trade:{reason}")

@@ -1196,7 +1196,12 @@ class StrategyEngine:
         _hard = bool(signals.get("_momentum_hard_trend_sub"))
         if ivb == "CRUSHING" and not _retry and not _hard:
             return f"bootstrap_momentum_iv_{ivb.lower()}"
-        if ivb == "DECLINING" and not _retry and not _hard:
+        if (
+            ivb == "DECLINING" and not _retry and not _hard
+            and not bool(
+                getattr(self.config, "momentum_boot_allow_iv_declining", False)
+            )
+        ):
             return f"bootstrap_momentum_iv_{ivb.lower()}"
         return None
 
@@ -10588,6 +10593,110 @@ class StrategyEngine:
         return None
 
     def _momentum_decision(self, signals: dict, block_reason: str) -> Optional[dict]:
+        """Momentum long, then (DAY_TREND_LANE only) the session-trend lane."""
+        res = self._momentum_decision_core(signals, block_reason)
+        if res is None and bool(getattr(self.config, "day_trend_lane", False)):
+            try:
+                lane = self._day_trend_lane(signals, block_reason)
+            except Exception as exc:
+                self.logger.warning(f"day_trend_lane failed: {exc}")
+                lane = None
+            if lane is not None:
+                signals.pop("_momentum_refuse_reason", None)
+                return lane
+        return res
+
+    def _session_trend_now(self, signals: dict):
+        """(state, z, since) of session_trend over today's stored 1m bars.
+        Cached per minute."""
+        from session_trend import trend_from_bars
+        now = now_ist()
+        day = today_ist().isoformat()
+        key = (day, now.strftime("%H:%M"))
+        cache = getattr(self, "_st_lane_cache", None)
+        if cache and cache[0] == key:
+            return cache[1]
+        rows = self.db.query(
+            "SELECT candle_time, open, close FROM intraday_candles "
+            "WHERE trading_date=? AND interval_min=1 AND candle_time >= '09:15' "
+            "AND candle_time < ? ORDER BY candle_time",
+            (day, now.strftime("%H:%M")),
+        ) or []
+        vix = None
+        try:
+            r = self.db.query_one(
+                "SELECT AVG(vix) AS v FROM market_snapshots "
+                "WHERE date=? AND time < '09:45' AND vix > 0", (day,))
+            vix = float(r["v"]) if r and r.get("v") else None
+        except Exception:
+            vix = None
+        vix = vix or float(signals.get("vix") or 0.0) or 15.0
+        bars = []
+        seen = set()
+        for r in rows:
+            t = str(r["candle_time"])[:5]
+            if t in seen or r.get("close") is None or r.get("open") is None:
+                continue
+            seen.add(t)
+            bars.append((t, float(r["open"]), float(r["close"])))
+        out = trend_from_bars(bars, vix)
+        self._st_lane_cache = (key, out)
+        return out
+
+    def _day_trend_lane(self, signals: dict, block_reason: str) -> Optional[dict]:
+        """DAY_TREND_LANE: long in the direction of a fresh session trend
+        (session_trend.py) when the momentum stack refused. Flat book, no
+        long yet today, before DAY_TREND_LANE_LAST_ENTRY."""
+        if signals.get("block_new_entries") or signals.get("spot") is None:
+            return None
+        if bool(signals.get("_tf_shadow")):
+            return None
+        now = now_ist()
+        hhmm = now.strftime("%H:%M")
+        last = str(getattr(self.config, "day_trend_lane_last_entry", "13:40") or "13:40")
+        first = str(getattr(self.config, "day_trend_lane_first_entry", "09:45") or "09:45")
+        if hhmm < max(first, "09:45") or hhmm > last:
+            return None
+        if self._count_open_positions() > 0 or self._count_momentum_entries() > 0:
+            return None
+        state, z, since = self._session_trend_now(signals)
+        if state not in ("UP", "DOWN") or not since:
+            return None
+        fresh = int(getattr(self.config, "day_trend_lane_fresh_min", 10) or 10)
+        try:
+            _sm = int(since[:2]) * 60 + int(since[3:5])
+            _nm = now.hour * 60 + now.minute
+        except (TypeError, ValueError):
+            return None
+        if _nm - _sm > fresh:
+            return None
+        direction = 1 if state == "UP" else -1
+        reason = (
+            f"day_trend_lane:{'LONG_CALL' if direction > 0 else 'LONG_PUT'}"
+            f":since={since}:z={z:+.2f}:replacing={str(block_reason)[:60]}"
+        )
+        size_mult = max(float(signals.get("size_multiplier") or 0.50), 0.10)
+        params = self.compute_momentum_params(direction, reason, signals, size_mult)
+        if not params.get("valid"):
+            self.logger.info(f"day_trend_lane params invalid: {params.get('reason')}")
+            return None
+        self._clamp_unbanked_one_lot(params, debit_only=True)
+        strat_name = params["strategy_name"]
+        if self._apply_day_pnl_risk_envelope(params, signals):
+            return None
+        self._log_decision(signals, "STRATEGY_SELECTED", reason, strat_name, params)
+        self._persist_decision(signals, strat_name, reason, params, "STRATEGY_SELECTED")
+        self.market_engine.finalize_cycle_log(
+            f"STRATEGY_SELECTED:{strat_name}", None, self._count_open_positions()
+        )
+        return {
+            "action":        "ENTER",
+            "strategy_name": strat_name,
+            "reason":        reason,
+            "params":        params,
+        }
+
+    def _momentum_decision_core(self, signals: dict, block_reason: str) -> Optional[dict]:
         """Long-premium substitute for a refused sell-side structure.
 
         Returns a complete ENTER decision, or None when the substitute is not

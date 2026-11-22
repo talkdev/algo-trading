@@ -29,6 +29,7 @@ from calibration_engine import CalibrationEngine
 from strategy_engine import StrategyEngine
 from execution_engine import ExecutionEngine
 from tape_state_engine import TapeStateEngine
+from readings_board import ReadingsBoard, explain as explain_reason
 # v8: the five Telegram lifecycle updates - engine started, a heartbeat every
 # TELEGRAM_HEARTBEAT_MIN minutes while it runs, a trade order placed, a trade
 # order closed, and the engine stopped with the reason. Its own module and its
@@ -127,6 +128,13 @@ class MainEngine:
             self.config, self.db, self.market_engine, self.cal_engine,
             self.client, self.logger, fill_model=fill_model,
             abort_mirror=abort_mirror,
+        )
+
+        # Live readings board (console + logs/readings/readings_<date>.csv).
+        # Display only; off in replay so backtests print/write nothing extra.
+        self.readings_board = ReadingsBoard(
+            Path(self.config.log_dir) / "readings",
+            enabled=not self.replay_mode,
         )
 
         # ── v7: per-trade console report ─────────────────────────────────
@@ -1472,6 +1480,8 @@ class MainEngine:
         except Exception as _cle:
             self.logger.debug(f"Cycle log regime update error: {_cle}")
 
+        _board_raw = ""
+        _board_said = ""
         try:
             # ── Step 5-8: guarded against the watchdog's flatten ──────────────
             # Monitoring, the hard-exit sweep and any new entry run under the
@@ -1543,20 +1553,58 @@ class MainEngine:
                         (_same_ok or not _closed_cycle)
                     )
 
+                    if not entry_possible:
+                        if current_time < dtime(9, 30):
+                            _board_said = "Opening range forming (before 09:30)"
+                        elif current_time > _entry_cut:
+                            _board_said = "Entry window closed for today"
+                        elif self.market_engine.state.get("daily_halted"):
+                            _board_said = "Day halted - no new trades"
+                        elif not bool(signals.get("or_computed", False)):
+                            _board_said = "Opening range not computed yet"
+                        else:
+                            _board_said = "No new entry this cycle"
                     if entry_possible:
                         try:
                             if self._feed_stale:
                                 signals = dict(signals)
                                 signals["_feed_stale"] = True
                             decision = self.strategy_engine.decide(signals)
+                            _board_raw = str(decision.get("reason") or "")
+                            _board_said = explain_reason(_board_raw)
                             if (
                                 decision.get("action") == "ENTER"
                                 and not self._feed_stale
                                 and self.running
                             ):
-                                self.execution_engine.process_entry_decision(
+                                _sn = str(
+                                    decision.get("strategy_name")
+                                    or (decision.get("params") or {}).get(
+                                        "strategy_name") or "trade"
+                                )
+                                _pid = self.execution_engine.process_entry_decision(
                                     decision, signals
                                 )
+                                if _pid:
+                                    _board_said = f"ENTERED {_sn}"
+                                else:
+                                    _blk = getattr(
+                                        self.execution_engine,
+                                        "last_entry_block", None,
+                                    )
+                                    _board_raw = f"{_board_raw}|exec:{_blk or ''}"
+                                    if str(_blk or "").startswith(
+                                        "long_only_credit_not_tradeable"
+                                    ):
+                                        _board_said = (
+                                            f"Credit setup ({_sn}) - skipped, "
+                                            f"long-only mode"
+                                        )
+                                    else:
+                                        _board_said = (
+                                            f"Wanted {_sn} - refused: "
+                                            f"{explain_reason(_blk) if _blk else 'not filled'}"
+                                        )
                             elif (
                                 decision.get("action") == "ENTER"
                                 and self._feed_stale
@@ -1603,6 +1651,9 @@ class MainEngine:
                 )
             self._print_cycle_footer(signals, total_pnl)
 
+            # ── Step 10b: Live readings board (display only) ──────────────
+            self._record_readings(signals, total_pnl, _board_raw, _board_said)
+
             # ── Step 11: Per-trade console report (v7) ────────────────────
             self._print_trade_report()
 
@@ -1621,6 +1672,87 @@ class MainEngine:
             self._cycle_in_progress = False
             self._last_cycle_ok_mono = time_module.monotonic()
             self._last_cycle_ok_at = now_ist()
+
+    def _record_readings(
+        self, signals: dict, total_pnl: float, raw: str, said: str
+    ) -> None:
+        """Feed the live readings board. Never raises."""
+        board = getattr(self, "readings_board", None)
+        if board is None or not board.enabled:
+            return
+        try:
+            pos_txt = ""
+            open_rows = self.execution_engine._get_open_positions(
+                today_ist().isoformat()
+            ) or []
+            if open_rows:
+                parts = []
+                for p in open_rows:
+                    _px = abs(float(p.get("entry_credit") or 0.0))
+                    parts.append(
+                        f"{p.get('strategy_name')} x{p.get('final_lots')} lots "
+                        f"in {str(p.get('entry_time') or '')[11:16]} @ {_px:.1f}"
+                    )
+                pos_txt = "; ".join(parts) + (
+                    f"  (open P&L Rs {self.compute_unrealized_pnl():,.0f})"
+                )
+                if not said or not said.startswith(("ENTERED", "Wanted")):
+                    said = f"Holding {open_rows[0].get('strategy_name')} - managing exit"
+            board.record(
+                now_ist(), signals, raw, said, pos_txt, total_pnl,
+                session=self._session_trend_inputs(signals),
+            )
+        except Exception as e:
+            self.logger.debug(f"readings board error: {e}")
+
+    def _session_trend_inputs(self, signals: dict) -> dict:
+        """Day open, session TWAP and opening VIX for the board's Day trend.
+
+        Read from today's stored 1-minute candles (so a mid-morning start
+        still sees the true 09:15 open). Queried once a minute; opening VIX
+        (average before 09:45) is fixed once known. Display only.
+        """
+        now = now_ist()
+        day = today_ist().isoformat()
+        cache = getattr(self, "_session_trend_cache", None)
+        if not isinstance(cache, dict) or cache.get("day") != day:
+            cache = {"day": day, "minute": None, "open": None,
+                     "twap": None, "vix": None}
+            self._session_trend_cache = cache
+        minute = now.strftime("%H:%M")
+        if cache["minute"] != minute:
+            cache["minute"] = minute
+            try:
+                rows = self.db.query(
+                    "SELECT candle_time, open, close FROM intraday_candles "
+                    "WHERE trading_date=? AND interval_min=1 "
+                    "AND candle_time >= '09:15' ORDER BY candle_time",
+                    (day,),
+                ) or []
+                closes = [float(r["close"]) for r in rows
+                          if r.get("close") is not None]
+                if rows and rows[0].get("open") is not None:
+                    cache["open"] = float(rows[0]["open"])
+                if closes:
+                    cache["twap"] = sum(closes) / len(closes)
+            except Exception:
+                pass
+            if cache["vix"] is None and minute >= "09:45":
+                try:
+                    r = self.db.query_one(
+                        "SELECT AVG(vix) AS v FROM market_snapshots "
+                        "WHERE date=? AND time < '09:45' AND vix > 0",
+                        (day,),
+                    )
+                    if r and r.get("v"):
+                        cache["vix"] = float(r["v"])
+                except Exception:
+                    pass
+        vix = cache["vix"] or signals.get("vix") or signals.get(
+            "prev_day_vix_close")
+        twap = cache["twap"] or signals.get("spot")
+        return {"open": cache["open"] or signals.get("day_open_spot"),
+                "twap": twap, "vix": vix}
 
     def _print_cycle_footer(self, signals: dict, total_pnl: float) -> None:
         """Print concise cycle summary to console."""
