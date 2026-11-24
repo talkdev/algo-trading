@@ -214,8 +214,11 @@ class ReadingsBoard:
         else:
             adx = f"{r['adx']:.1f}" + ("" if r["mature"] else " warming")
         said = r["said"]
-        if mark == "  " and r.get("n", 1) > 1:
-            said = f"{said}  [x{r['n']} to {r['until'][:5]}]"
+        if r.get("n", 1) > 1:
+            if mark == "  ":
+                said = f"{said}  [x{r['n']} to {r['until'][:5]}]"
+            else:
+                said = f"{said}  [x{r['n']} so far, now {r['until'][:8]}]"
         trend = r.get("trend") or "-"
         if r.get("z") is not None and trend not in ("-",):
             trend = f"{trend} {r['z']:+.1f}s"
@@ -229,11 +232,16 @@ class ReadingsBoard:
     def _print(self, cur: dict, position: str, total_pnl) -> None:
         bar = "-" * 132
         print(bar)
-        print(f"  LIVE READINGS  (last {len(self._rows)} changes; '>>' = now)")
+        print(f"  LIVE READINGS  (last {len(self._rows)} changes; '>>' = current state, since its start time)")
         print("  " + " ".join(n.ljust(w) if w else n for n, w in self.COLS))
         for r in self._rows[:-1]:
             print(self._fmt(r, "  "))
-        print(self._fmt(cur, ">>"))
+        # '>>' = the current run: Time is when this state began (not the
+        # latest cycle — that read as a gap after a long run), live values
+        # from this cycle, and the repeat count so far.
+        run = self._rows[-1] if self._rows else cur
+        live = dict(cur, time=run["time"], n=run.get("n", 1), until=cur["time"])
+        print(self._fmt(live, ">>"))
         pnl = f"Rs {total_pnl:,.0f}" if total_pnl is not None else "-"
         print(f"  Position: {position or 'none'}   |   Day P&L: {pnl}")
         print("  Day trend = move from today's open in expected-daily-moves (s):"

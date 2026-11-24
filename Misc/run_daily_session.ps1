@@ -123,6 +123,16 @@ try {
             Write-Host "main.py exited with code $code"
             Write-LaunchLog "main.py exited code=$code"
 
+            # Fold + shrink the live WAL so tomorrow's 08:00 open does not
+            # replay days of frames (2026-11-23: 8.5 GB WAL, ~25 min silent
+            # startup). Near-instant when main.py's EOD checkpoint already
+            # rewound it.
+            Write-Host ""
+            Write-Host "[2b/4] Compacting live WAL (core.compact_live_wal)..."
+            Write-LaunchLog "Starting compact_wal (core.compact_live_wal)"
+            & $Py -c 'import sys, core; sys.exit(core.compact_live_wal())'
+            Write-LaunchLog "compact_wal exited code=$LASTEXITCODE"
+
             # Always split after a live session attempt so per_day shards
             # pick up today's tape (read-only; refuses if writer lock held).
             Write-Host ""

@@ -3336,6 +3336,9 @@ def sqlite_readonly_uri(path) -> str:
     return f"file:{Path(path).resolve().as_posix()}?mode=ro"
 
 
+WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+
+
 def protect_sqlite_connection(con: sqlite3.Connection) -> sqlite3.Connection:
     """Disable close-checkpoint and autocheckpoint on this connection.
 
@@ -3402,8 +3405,20 @@ class Database:
                 f"Duplicate database file(s) beside {self.db_path.name}: {names}. "
                 f"Move them out of {self.db_path.parent} before starting."
             )
-        if self.db_path.exists() and not skip_integrity_check:
-            self._assert_file_healthy(self.db_path)
+        _wal = Path(str(self.db_path) + "-wal")
+        try:
+            _wal_mb = _wal.stat().st_size / (1024 * 1024)
+        except OSError:
+            _wal_mb = 0.0
+        if _wal_mb > 512:
+            # First read replays the whole WAL with no other output — make
+            # the wait visible instead of a silent "stuck at main.py".
+            print(
+                f"[DB] {_wal.name} is {_wal_mb:,.0f} MB — SQLite must replay it "
+                f"before startup continues (can take many minutes on a cold "
+                f"cache). After the session, core.compact_live_wal() shrinks it.",
+                flush=True,
+            )
         self._acquire_writer_lock()
         self._conn = None
         try:
@@ -3413,10 +3428,18 @@ class Database:
                 timeout=60,
             )
             protect_sqlite_connection(self._conn)
+            # Probe on THIS connection (before schema/migrations). A separate
+            # probe connection replayed the whole WAL, closed, dropped the
+            # wal-index, and the writer replayed it again (2× cold start).
+            if not skip_integrity_check:
+                self._assert_file_healthy(self.db_path, con=self._conn)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL;")
             # Re-assert after journal_mode; WAL open must not autocheckpoint.
             self._conn.execute("PRAGMA wal_autocheckpoint=0;")
+            # When checkpoint() rewinds a fully-copied WAL, shrink the file
+            # to this size (never touches un-copied frames).
+            self._conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES};")
             # FULL: every commit reaches the disk before returning.
             self._conn.execute("PRAGMA synchronous=FULL;")
             # Keep the session in the WAL. Default autocheckpoint=1000 copies
@@ -3441,7 +3464,9 @@ class Database:
             raise
 
     @staticmethod
-    def _assert_file_healthy(path: Path) -> None:
+    def _assert_file_healthy(
+        path: Path, con: Optional[sqlite3.Connection] = None
+    ) -> None:
         """Refuse to open a primary whose chain table cannot be read.
 
         A full ``PRAGMA quick_check`` plus ``COUNT(*)`` walks the whole
@@ -3458,8 +3483,10 @@ class Database:
         full = os.environ.get("DB_STARTUP_FULL_CHECK", "").strip().lower() in (
             "1", "true", "yes", "on",
         )
+        own = con is None
         try:
-            con = open_sqlite_readonly(path, timeout=30)
+            if own:
+                con = open_sqlite_readonly(path, timeout=30)
             try:
                 has_chain = con.execute(
                     "SELECT 1 FROM sqlite_master "
@@ -3491,7 +3518,8 @@ class Database:
                     f"python restore_primary_db.py"
                 ) from exc
             finally:
-                con.close()
+                if own:
+                    con.close()
         except sqlite3.DatabaseError:
             raise
         except sqlite3.Error as exc:
@@ -4061,10 +4089,19 @@ class Database:
         Call only when the writer is idle (end of session / process exit).
         Never from a signal handler and never every cycle.
 
-        PASSIVE / FULL / RESTART are allowed. RESTART is the default: it
-        finishes the copy and resets the WAL so it does not grow without
-        bound. TRUNCATE is refused — a kill after the btree rewrite and
-        before WAL reset is how the live primary went malformed.
+        PASSIVE / FULL / RESTART are allowed. RESTART is the default.
+        TRUNCATE is refused — a kill after the btree rewrite and before
+        WAL reset is how the live primary went malformed.
+
+        RESTART alone does NOT reset the log: it only arranges for the
+        *next write* to rewind the WAL. With NO_CKPT_ON_CLOSE the process
+        exits without that write, the next process's WAL recovery sets
+        nBackfill=0, and the log keeps appending forever (2026-11-23:
+        8.5 GB / 2.16M frames, ~25 min silent replay at startup). So after
+        a complete RESTART we issue one no-op write (user_version rewrite):
+        SQLite rewinds the WAL header (new salt) and, with
+        journal_size_limit set, truncates the file — only after every
+        frame is already in the main file and fsynced.
         """
         mode_u = str(mode or "RESTART").upper()
         if mode_u == "TRUNCATE":
@@ -4080,7 +4117,64 @@ class Database:
             row = conn.execute(f"PRAGMA wal_checkpoint({mode_u})").fetchone()
             if row is None:
                 return None
-            return (int(row[0]), int(row[1]), int(row[2]))
+            busy, log, ckpt = int(row[0]), int(row[1]), int(row[2])
+            if (
+                mode_u == "RESTART"
+                and busy == 0
+                and log == ckpt
+                and log > 0
+                and not conn.in_transaction
+            ):
+                # Rewind the WAL now (see docstring). Same value → no data
+                # change; it is just the write that triggers the restart.
+                v = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                conn.execute(f"PRAGMA user_version={v}")
+            return (busy, log, ckpt)
+
+    def wal_size_bytes(self) -> int:
+        try:
+            return Path(str(self.db_path) + "-wal").stat().st_size
+        except OSError:
+            return 0
+
+
+def compact_live_wal(path: Optional[Path] = None) -> int:
+    """Fold the live DB's WAL into the main file and shrink it.
+
+    Run after main.py exits — run_daily_session.ps1 calls
+    ``python -c "import sys, core; sys.exit(core.compact_live_wal())"``
+    before the split. Same Database wrapper as main.py: writer lock (refuses
+    while main.py runs), RESTART checkpoint (never TRUNCATE), then the WAL
+    rewind + journal_size_limit shrink in Database.checkpoint().
+
+    Near-instant when main.py's EOD checkpoint already rewound the WAL. If a
+    session crashed before EOD, this pays the replay cost after market
+    instead of at the next 08:00 open.
+    Returns 0 ok, 1 checkpoint busy/incomplete, 2 could not open.
+    """
+    path = Path(path) if path is not None else DEFAULT_DB_PATH
+    wal = path.with_name(path.name + "-wal")
+    before = wal.stat().st_size if wal.exists() else 0
+    print(f"[compact_wal] {wal.name}: {before / 1048576:,.0f} MB before", flush=True)
+    t0 = time.time()
+    try:
+        db = Database(path, skip_integrity_check=True)
+    except Exception as exc:
+        print(f"[compact_wal] cannot open {path}: {exc}", flush=True)
+        return 2
+    try:
+        res = db.checkpoint("RESTART")
+    finally:
+        db.close()
+    after = wal.stat().st_size if wal.exists() else 0
+    print(
+        f"[compact_wal] RESTART result={res} -> {after / 1048576:,.0f} MB "
+        f"after ({time.time() - t0:,.0f}s)",
+        flush=True,
+    )
+    if res is None or res[0] != 0 or res[1] != res[2]:
+        return 1
+    return 0
 
 
 # ─────────────────────────────────────────────
