@@ -1673,6 +1673,24 @@ class MainEngine:
             self._last_cycle_ok_mono = time_module.monotonic()
             self._last_cycle_ok_at = now_ist()
 
+    def _long_calendar_blocker(self, signals: dict) -> str:
+        """Board text when the expiry calendar alone rules out a long today
+        (DTE below MOMENTUM_MIN_DTE; there is no upper cap). A sell-side
+        stand-aside can return before the momentum gate runs and hide it.
+        Display only.
+        """
+        cfg = self.config
+        if not bool(getattr(cfg, "long_only_mode", False)):
+            return ""
+        try:
+            dte = int(signals.get("actual_dte"))
+        except (TypeError, ValueError):
+            return ""
+        lo = int(getattr(cfg, "momentum_min_dte", 0))
+        if dte < lo:
+            return f"No longs today - expiry too close (DTE {dte} < min {lo})"
+        return ""
+
     def _record_readings(
         self, signals: dict, total_pnl: float, raw: str, said: str
     ) -> None:
@@ -1688,7 +1706,22 @@ class MainEngine:
             if open_rows:
                 parts = []
                 for p in open_rows:
+                    # Show the actual fill (legs), not the planned price that
+                    # positions.entry_credit holds (11-25: 221.3 vs 222.58).
                     _px = abs(float(p.get("entry_credit") or 0.0))
+                    try:
+                        _legs = self.execution_engine._get_position_legs(
+                            str(p.get("position_id"))
+                        ) or []
+                        _net = sum(
+                            float(l.get("entry_price") or 0.0)
+                            * (1 if str(l.get("action")) == "SELL" else -1)
+                            for l in _legs
+                        )
+                        if _legs and _net:
+                            _px = abs(_net)
+                    except Exception:
+                        pass
                     parts.append(
                         f"{p.get('strategy_name')} x{p.get('final_lots')} lots "
                         f"in {str(p.get('entry_time') or '')[11:16]} @ {_px:.1f}"
@@ -1698,6 +1731,8 @@ class MainEngine:
                 )
                 if not said or not said.startswith(("ENTERED", "Wanted")):
                     said = f"Holding {open_rows[0].get('strategy_name')} - managing exit"
+            elif not str(said or "").startswith(("ENTERED", "Wanted")):
+                said = self._long_calendar_blocker(signals) or said
             board.record(
                 now_ist(), signals, raw, said, pos_txt, total_pnl,
                 session=self._session_trend_inputs(signals),

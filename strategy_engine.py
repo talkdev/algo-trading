@@ -658,10 +658,15 @@ class StrategyEngine:
         """
         names = tuple(MOMENTUM_STRATEGIES)
         marks = ",".join("?" * len(names))
+        # ABORTED = the order never filled (broker reject / timeout, nothing
+        # held). Live 2026-11-25: one RMS-rejected LONG_CALL used up the
+        # day's only long. Repeated failures are capped separately by
+        # _count_momentum_aborts so a persistent reject cannot spam orders.
         try:
             row = self.db.query_one(
                 f"SELECT COUNT(*) AS cnt FROM positions "
-                f"WHERE trading_date=? AND strategy_name IN ({marks})",
+                f"WHERE trading_date=? AND strategy_name IN ({marks}) "
+                f"AND COALESCE(status,'') <> 'ABORTED'",
                 (today_ist().isoformat(),) + names,
             )
         except Exception:
@@ -669,6 +674,21 @@ class StrategyEngine:
         db_cnt = int(row["cnt"]) if row else 0
         st_cnt = int(self.market_engine.state.get("momentum_entries", 0) or 0)
         return max(db_cnt, st_cnt)
+
+    def _count_momentum_aborts(self) -> int:
+        """Momentum entries today that never filled (status ABORTED)."""
+        names = tuple(MOMENTUM_STRATEGIES)
+        marks = ",".join("?" * len(names))
+        try:
+            row = self.db.query_one(
+                f"SELECT COUNT(*) AS cnt FROM positions "
+                f"WHERE trading_date=? AND strategy_name IN ({marks}) "
+                f"AND status='ABORTED'",
+                (today_ist().isoformat(),) + names,
+            )
+        except Exception:
+            row = None
+        return int(row["cnt"]) if row else 0
 
     def _minutes_to_time(self, t1: dtime, t2: dtime) -> float:
         dt1 = datetime.combine(today_ist(), t1)
@@ -10024,6 +10044,8 @@ class StrategyEngine:
 
         # ── one clip a day (reload after banked debit TARGET allowed) ──
         _mom_max = int(getattr(cfg, "momentum_max_trades_per_day", 1))
+        if self._count_momentum_aborts() >= 3:
+            return False, "momentum_entry_failed_3x_today", 0
         _mom_cnt = self._count_momentum_entries()
         if _mom_cnt >= _mom_max:
             # Oct6: first LONG_CALL banked then daily_limit while spot ran

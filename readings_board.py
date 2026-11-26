@@ -45,8 +45,8 @@ _EXPLAIN: Tuple[Tuple[str, str], ...] = (
     ("momentum_spent_chase", "Move already near the day's extreme - don't chase"),
     ("momentum_spent_crush", "Move spent and IV falling - don't chase"),
     ("momentum_spent_move_extreme", "Day's expected move already used up"),
-    ("momentum_no_call_spent_day_used", "Upside already used up - no call"),
-    ("momentum_no_put_spent_day_used", "Downside already used up - no put"),
+    ("momentum_no_call_spent_day_used", "Upside already used up ({n}% of expected move) - no call"),
+    ("momentum_no_put_spent_day_used", "Downside already used up ({n}% of expected move) - no put"),
     ("momentum_no_call_under", "Sell-premium regime with upside spent - no call"),
     ("momentum_no_put_under", "Sell-premium regime with downside spent - no put"),
     ("momentum_put_not_through_or_low", "Put needs price below opening-range low"),
@@ -58,6 +58,9 @@ _EXPLAIN: Tuple[Tuple[str, str], ...] = (
     ("momentum_spot_velocity_too_fast", "Price moving too fast - waiting for calmer entry"),
     ("momentum_confidence_", "Regime confidence too low for a long"),
     ("momentum_wide_or_no_debit", "Wide opening range - no long yet"),
+    ("momentum_wide_or_call_needs_confirmed_tape",
+     "Call needs confirmation (tape TREND_ON, STRONG label or higher ADX)"),
+    ("momentum_no_call_near_expiry", "Near expiry, quiet IV - call needs a confirmed trend"),
     ("momentum_early_needs_strong_or_break", "Early session - needs strong trend + range break"),
     ("momentum_wait_spike_low", "Opening-spike low - waiting until 13:00"),
     ("momentum_only_", "Too close to the hard exit for a new long"),
@@ -122,8 +125,9 @@ def explain(raw: str) -> str:
                 )
             except (IndexError, KeyError):
                 return text
-    # Unknown code: show it readably rather than hide it.
-    head = raw.split("|", 1)[0]
+    # Unknown code: show it readably rather than hide it. Prefer the long
+    # (momentum) refusal over the sell-side reason in front of it.
+    head = frags[0].split("|", 1)[0]
     return head.replace("_", " ")[:70]
 
 
@@ -176,6 +180,13 @@ class ReadingsBoard:
         spot = self._f(signals.get("spot"))
         adx = self._f(signals.get("adx_15"))
         mature = bool(signals.get("adx_15_mature", False))
+        # Engine reasons carry ADX rounded to 0 dp ("adx_20_lt_20" for 19.6);
+        # show the live reading so it never reads "ADX 20 < 20".
+        if adx is not None and said:
+            said = re.sub(
+                r"\(ADX \d+(?:\.\d+)? (<|below) ",
+                lambda m: f"(ADX {adx:.1f} {m.group(1)} ", said, count=1,
+            )
         trend, z = self._trend.update(
             spot, session.get("open"), session.get("twap"),
             session.get("vix"), t[:5],

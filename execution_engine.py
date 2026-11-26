@@ -473,8 +473,15 @@ class LiveOrderExecutor:
                 if status in self._TERMINAL_OK and fully_filled and price > 0:
                     return price
                 if status in self._TERMINAL_BAD:
+                    _why = self._order_reject_detail(details)
+                    self.logger.error(
+                        f"[LIVE] ORDER REJECT order_id={order_id} "
+                        f"status={status} reason={_why or 'n/a'} "
+                        f"raw={str(details.get('status_message_raw') or '')[:200]}"
+                    )
                     raise RuntimeError(
                         f"{phase.lower()} order {order_id} terminated as '{status}'"
+                        + (f" — {_why}" if _why else "")
                     )
             except RuntimeError:
                 raise
@@ -1917,6 +1924,32 @@ class ExecutionEngine:
         if not chain:
             return "NO_GO", {"reason": "chain_unavailable_at_execution"}
 
+        # ── Check 2b: long premium must fit the cash at the broker ────────
+        # Live 2026-11-25: 10-lot LONG_CALL @220.8 needed ₹1,43,520 vs
+        # ₹1,23,280 available → RMS reject, and the day's long was lost.
+        # A long's margin is its full premium, so size down to what the
+        # account can pay for instead of sending an order the RMS refuses.
+        if (
+            str(params.get("strategy_name") or "") in ("LONG_CALL", "LONG_PUT")
+            and not self.config.paper_trade_mode
+        ):
+            _fit = self._long_lots_affordable(params, chain, final_lots)
+            if _fit is not None:
+                _lots_fit, _avail, _per_lot = _fit
+                if _lots_fit < 1:
+                    return "NO_GO", {
+                        "reason": (
+                            f"long_funds_insufficient_avail_{_avail:.0f}"
+                            f"_per_lot_{_per_lot:.0f}"
+                        )
+                    }
+                if _lots_fit < final_lots:
+                    self.logger.warning(
+                        f"LONG_FUNDS_FIT: lots {final_lots} → {_lots_fit} "
+                        f"(available ₹{_avail:,.0f}, ≈₹{_per_lot:,.0f}/lot)"
+                    )
+                    final_lots = _lots_fit
+
         # ── Check 3: Leg-level validation ─────────────────────────────────
         for leg in params.get("legs", []):
             strike   = float(leg.get("strike", 0))
@@ -2079,6 +2112,41 @@ class ExecutionEngine:
                     params["margin_headroom_rupees"] = round(available - need, 2)
 
         return "GO", params
+
+    def _long_lots_affordable(
+        self, params: dict, chain: dict, lots: int
+    ) -> Optional[Tuple[int, float, float]]:
+        """(lots that fit, available ₹, ₹ per lot) for a long premium buy.
+
+        Per-lot cost is the BUY leg's ask plus the 5-tick entry cross, with
+        3% headroom for the limit walk. None when funds or the quote are
+        unknown — the entry then proceeds as before (fail-open).
+        """
+        buys = [l for l in params.get("legs", []) if l.get("action") == "BUY"]
+        if not buys:
+            return None
+        tick = float(getattr(self.config, "tick_size", 0.05) or 0.05)
+        lot_size = int(getattr(self.config, "lot_size", 0) or 0)
+        if lot_size <= 0:
+            return None
+        per_lot = 0.0
+        for leg in buys:
+            opt = chain.get(float(leg.get("strike", 0)), {}).get(
+                str(leg.get("option_type", "")), {}
+            )
+            try:
+                px = float(opt.get("ask") or 0.0) or float(opt.get("ltp") or 0.0)
+            except (TypeError, ValueError, AttributeError):
+                px = 0.0
+            if px <= 0:
+                px = float(leg.get("exec_price", 0) or 0)
+            if px <= 0:
+                return None
+            per_lot += (px + 5 * tick) * lot_size * 1.03
+        available = self._broker_available_margin()
+        if available is None or per_lot <= 0:
+            return None
+        return min(int(lots), int(available // per_lot)), available, per_lot
 
     def _broker_available_margin(self) -> Optional[float]:
         """Live available margin, or None when it cannot be determined.
