@@ -621,7 +621,7 @@ REBALANCE_FREQ = "M"               # "M" monthly or "Q" quarterly (month-ends on
 # reasons share this cap. Charges require extra cash but do not consume the
 # investment allowance. Unfilled accepted orders reserve their worst-case
 # notional until broker reconciliation. Never lifted to fill a target plan.
-INVEST_PER_DAY = 1000              # user default 2026-11-08: Rs 1,000/day
+INVEST_PER_DAY = 100              # user default 2026-11-08: Rs 1,000/day
 SIP_MODE = True                    # fixed: rebalance sells/rotates; SIP buys
 SIP_BASKET_KEY = "sip_basket"      # meta key: comma-separated selected symbols
 SIP_BASKET_DATE_KEY = "sip_basket_date"   # meta key: signal date of the basket

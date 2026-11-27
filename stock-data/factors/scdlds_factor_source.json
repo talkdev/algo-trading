@@ -1,0 +1,11 @@
+{
+  "provider": "scdlds",
+  "source_url": "https://quantfin.scdlds.com/Data/Factor_Data/ff5.csv",
+  "retrieved_at_utc": "2026-11-27T06:02:47.591983+00:00",
+  "source_units": "decimal",
+  "normalized_units": "decimal returns",
+  "first_month": "2003-10",
+  "latest_month": "2026-10",
+  "complete_months": 277,
+  "raw_sha256": "c0f090b645461ed8c09b930dad302b1a4293ec87d8bb3cf3b1db2ea8bcbb089c"
+}
