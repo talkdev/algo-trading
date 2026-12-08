@@ -22,6 +22,7 @@ from core import (
     load_config, setup_logging,
     # v7: per-trade console report + the fill-based entry credit
     TradeConsoleReporter, realised_entry_credit,
+    check_order_route_ip,
 )
 from data_engine import MarketDataEngine
 from regime_engine import RegimeEngine, merge_regime_into_signals
@@ -186,6 +187,9 @@ class MainEngine:
         self._watchdog_failures     = 0
         self._signal_received       = None
         self._shutdown_done         = False
+        # Order-route (Upstox static IP) check: see _check_order_route().
+        self._last_route_check_mono = 0.0
+        self._route_ok              = True
 
         # Replay must not steal SIGINT from the parent CLI / harness.
         if not self.replay_mode:
@@ -1935,6 +1939,59 @@ class MainEngine:
         except Exception as e:
             self.logger.debug(f"telegram stop update error: {e}")
 
+    def _check_order_route(self, when: str = "periodic") -> bool:
+        """Live only: will Upstox accept an order from this machine now?
+
+        2026-11-27, 12-03 and 12-08 every live entry was refused with
+        UDAPI1154 because a VPN tunnel sent orders from the wrong IP, and
+        nobody was told. This compares the outbound IP with the registered
+        one, holds new entries while it is wrong (so the day's retries are
+        not burned on orders that cannot be placed) and pages on every
+        change of state. Fails open when the IP cannot be read.
+        """
+        if self.replay_mode or self.config.paper_trade_mode:
+            return True
+        ee = self.execution_engine
+        learned = str(getattr(ee, "registered_static_ip", "") or "")
+        try:
+            ok, public_ip, detail = check_order_route_ip(learned)
+        except Exception as e:
+            self.logger.debug(f"order-route check error: {e}")
+            return self._route_ok
+        was_ok = self._route_ok and not getattr(ee, "order_route_block", None)
+        if ok:
+            if not was_ok:
+                self.logger.warning(
+                    f"ORDER ROUTE RESTORED ({when}): {detail} — "
+                    f"new entries allowed again"
+                )
+                self.telegram.send(
+                    f"✅ Order route restored: orders now leave from "
+                    f"{public_ip}. New entries are allowed again."
+                )
+            else:
+                self.logger.info(f"Order route OK ({when}): {detail}")
+            ee.order_route_block = None
+            self._route_ok = True
+            return True
+        ee.order_route_block = f"static_ip_mismatch_{public_ip}"
+        if was_ok:
+            self.logger.critical(
+                f"ORDER ROUTE BLOCKED ({when}): {detail}. Upstox will refuse "
+                f"every order (UDAPI1154). New entries are held until fixed. "
+                f"Disconnect the VPN/proxy on this server."
+            )
+            self.telegram.send(
+                "🚨 ORDERS WILL BE REJECTED BY UPSTOX\n"
+                f"This server is sending traffic from {public_ip}, not the "
+                f"static IP registered with Upstox ({detail}).\n"
+                "Disconnect the VPN (Proton VPN) on the trading server. "
+                "New entries are on hold and resume by themselves once the "
+                "route is fixed."
+            )
+        self._route_ok = False
+        return False
+
     def _telegram_notify_start_failed(self, reason: str) -> None:
         """A start that never reached the loop still gets one message.
 
@@ -2798,6 +2855,8 @@ class MainEngine:
         self._reconcile_unresolved_dispatches()
         if not self.replay_mode:
             self._print_default_live_guards()
+        self._check_order_route(when="startup")
+        self._last_route_check_mono = time_module.monotonic()
 
         # Startup calibration
         self._run_calibration_cycle(force=True, schedule="startup")
@@ -2907,6 +2966,11 @@ class MainEngine:
                     )
                     self.perform_end_of_day_tasks()
                     break
+
+                # ── Order-route static-IP check (every 300s, live only) ───
+                if (now_mono - self._last_route_check_mono) >= 300.0:
+                    self._last_route_check_mono = now_mono
+                    self._check_order_route()
 
                 # ── Spot bar cycle (every 60s) ────────────────────────────
                 if (now_mono - self._last_spot_time) >= self.config.spot_bar_interval_sec:

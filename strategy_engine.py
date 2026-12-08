@@ -9805,6 +9805,35 @@ class StrategyEngine:
                     f"momentum_afternoon_no_strong_continuation_"
                     f"adx_{adx:.0f}_loc_{_spent_loc:.2f}"
                 ), 0
+        # Rolled-over trend: a momentum long buys a move that is still
+        # running. When price has already given back ≥35% of the day's
+        # expected move (opening straddle) from the session extreme in the
+        # trade direction, the trend has turned and the long buys the fade,
+        # whatever the lagging tape/ADX labels still say. Both directions,
+        # every DTE. Sep09–Dec08: all 21 winners entered within 22% of the
+        # extreme; Dec08 11:54 LONG_CALL entered 57% below the high (tape
+        # still TREND_ON, ADX 65→53) and stopped in 9 min (−₹10.5k).
+        try:
+            _rt_cap = float(
+                getattr(cfg, "momentum_max_retrace_em_pct", 35.0) or 35.0
+            )
+            _rt_em = float(signals.get("opening_straddle_pts") or 0.0)
+            _rt_spot = float(signals.get("spot") or 0.0)
+            _, _, _rt_hi, _rt_lo = self._session_range_pos(signals)
+            if _rt_em > 20.0 and _rt_spot > 0.0 and _rt_hi > 0.0 and _rt_lo > 0.0:
+                _rt_back = (
+                    (_rt_hi - _rt_spot) if direction > 0
+                    else (_rt_spot - _rt_lo)
+                )
+                _rt_pct = 100.0 * _rt_back / _rt_em
+                if _rt_pct >= _rt_cap:
+                    return False, (
+                        f"momentum_trend_rolled_over_retrace_{_rt_pct:.0f}"
+                        f"pct_of_expected_move"
+                    ), 0
+        except (TypeError, ValueError):
+            pass
+
         # LONG_CALL into rich, crushing premium is inverted — sell the
         # upside, don't buy it. Hard-sub + strong ADX / TREND_ON may still
         # express (Sep23); bare sell-vol crush chases stay dark (Oct16).

@@ -4273,6 +4273,102 @@ class UpstoxAPIError(Exception):
         self.maybe_delivered = bool(maybe_delivered)
 
 
+# ── Order-route static-IP check ───────────────────────────────────────────
+# Upstox only accepts order placement from the static IP registered on the
+# app (UDAPI1154). Live 2026-11-27 / 12-03 / 12-08: a Proton VPN tunnel
+# (adapter "ProTUN", started 11-26) carried all traffic, so orders left from
+# the VPN exit 45.82.64.235 instead of this server's own 103.211.56.67 and
+# every entry was refused at the broker. Market data still worked, so the
+# engine looked healthy. This check catches that before an order is sent.
+
+_UDAPI1154_RE = re.compile(
+    r"configured static IP \(([\d.]+)\).*?request origin IP \(([\d.]+)\)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def parse_static_ip_error(text: Any) -> Optional[Tuple[str, str]]:
+    """(registered_ip, origin_ip) from a UDAPI1154 rejection, else None."""
+    s = str(text or "")
+    if "UDAPI1154" not in s and "static IP" not in s:
+        return None
+    m = _UDAPI1154_RE.search(s)
+    if m:
+        return m.group(1), m.group(2)
+    return ("", "")
+
+
+def _public_ipv4(timeout: float = 5.0) -> str:
+    """This machine's outbound IPv4 address as the internet sees it."""
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip",
+                "https://checkip.amazonaws.com"):
+        try:
+            r = requests.get(url, timeout=timeout)
+            ip = (r.text or "").strip()
+            if r.ok and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip):
+                return ip
+        except Exception:
+            continue
+    return ""
+
+
+def _local_public_ipv4s() -> List[str]:
+    """Globally routable IPv4 addresses bound to this machine's adapters."""
+    import ipaddress
+    import socket
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None,
+                                       socket.AF_INET):
+            ips.add(info[4][0])
+    except Exception:
+        pass
+    out = []
+    for ip in ips:
+        try:
+            if ipaddress.ip_address(ip).is_global:
+                out.append(ip)
+        except ValueError:
+            continue
+    return sorted(out)
+
+
+def check_order_route_ip(expected_ip: str = "",
+                         timeout: float = 5.0) -> Tuple[bool, str, str]:
+    """Will Upstox accept orders from this machine's current route?
+
+    Returns (ok, public_ip, detail). The expected IP is, in order: the
+    argument (learned from a UDAPI1154 message), UPSTOX_STATIC_IP in
+    env.txt / the environment, else any public IP bound to a local adapter
+    (a server with its own public NIC, like this one). Fails open (ok=True)
+    when the public IP cannot be read or nothing is known to compare with,
+    so a flaky lookup never stops trading on its own.
+    """
+    expected = str(expected_ip or "").strip()
+    if not expected:
+        expected = str(
+            load_env_file(Path(__file__).resolve().parent / "env.txt").get(
+                "UPSTOX_STATIC_IP", "")
+            or os.environ.get("UPSTOX_STATIC_IP", "")
+        ).strip()
+    public_ip = _public_ipv4(timeout)
+    if not public_ip:
+        return True, "", "public_ip_unknown"
+    if expected:
+        if public_ip == expected:
+            return True, public_ip, f"matches_static_ip_{expected}"
+        return False, public_ip, f"public_ip_{public_ip}_not_static_ip_{expected}"
+    local = _local_public_ipv4s()
+    if not local:
+        return True, public_ip, "behind_nat_no_reference"
+    if public_ip in local:
+        return True, public_ip, f"direct_route_{public_ip}"
+    return False, public_ip, (
+        f"public_ip_{public_ip}_not_local_nic_{'/'.join(local)}"
+        "_vpn_or_proxy_in_path"
+    )
+
+
 class UpstoxClient:
     """
     Upstox API v2 client with:

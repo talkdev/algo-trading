@@ -20,7 +20,7 @@ from core import (
     print_section, print_kv_table,
     load_config, setup_logging,
     RateLimiter, UpstoxClient,
-    UpstoxAPIError, AlertNotifier,
+    UpstoxAPIError, AlertNotifier, parse_static_ip_error,
     # v7: the entry credit the FILLS booked, as against the one the strategy
     # engine planned. Used by execute_close() to settle a trade on its own
     # prices; the same function feeds the per-trade console report.
@@ -1790,6 +1790,14 @@ class ExecutionEngine:
         if current_cap <= 0:
             return "NO_GO", {"reason": "current_capital_zero_or_negative"}
 
+        # ── Check 0: order route (Upstox static IP) ───────────────────────
+        # Set by MainEngine._check_order_route() or by a UDAPI1154 refusal.
+        # Holding here keeps the day's 3 entry attempts for when the route
+        # is fixed instead of spending them on orders that cannot be placed.
+        _route_blk = getattr(self, "order_route_block", None)
+        if _route_blk and not self.config.paper_trade_mode:
+            return "NO_GO", {"reason": f"order_route_blocked_{_route_blk}"}
+
         # ── Check 1: Daily loss limit ─────────────────────────────────────
         daily_pnl  = float(state.get("daily_pnl", 0.0) or 0.0)
         daily_loss = max(0.0, -daily_pnl)
@@ -2359,6 +2367,23 @@ class ExecutionEngine:
 
         except Exception as e:
             self.logger.error(f"Entry execution failed: {e}")
+            _ip_err = parse_static_ip_error(e)
+            if _ip_err is not None:
+                _reg, _orig = _ip_err
+                if _reg:
+                    self.registered_static_ip = _reg
+                self.order_route_block = f"static_ip_mismatch_{_orig or 'unknown'}"
+                self.logger.critical(
+                    f"ORDER ROUTE BLOCKED: Upstox refused the order (UDAPI1154) "
+                    f"— registered static IP {_reg or '?'}, request came from "
+                    f"{_orig or '?'}. New entries held until the route is fixed."
+                )
+                self._alert(
+                    "CRITICAL",
+                    f"Upstox rejected {params.get('strategy_name')}: static IP "
+                    f"mismatch (registered {_reg or '?'}, sent from "
+                    f"{_orig or '?'}). Disconnect the VPN on the trading server.",
+                )
             unwind_ok = True
             if filled_legs:
                 self.logger.critical(
