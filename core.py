@@ -473,6 +473,71 @@ def get_high_impact_events() -> Dict[date, str]:
     return _HIGH_IMPACT_EVENTS_CACHE
 
 
+# A full NSE year closes on 13-16 weekdays. Fewer than this many listed for a
+# year means the exchange circular for that year has not been loaded yet and
+# only the fixed-date holidays are in the file.
+CALENDAR_MIN_WEEKDAY_HOLIDAYS = 10
+# How far ahead each calendar must reach before the engine says so.
+CALENDAR_LOOKAHEAD_DAYS = 45
+# Each scheduled source runs out on its own: RBI publishes one financial year
+# at a time (around March), the Fed and BLS one calendar year at a time.
+_CALENDAR_EVENT_SOURCES = ("RBI MPC", "US FOMC", "US CPI")
+
+
+def calendar_coverage_warnings(today: Optional[date] = None) -> List[str]:
+    """Plain-English warnings when nse_holidays.json or
+    high_impact_events.json stop covering the weeks ahead.
+
+    Both files are hand-edited and end without notice. Past the last holiday
+    every weekday looks tradeable and every Tuesday looks like an expiry;
+    past the last event every session runs as NORMAL, so event sizing and
+    the event-day entry refusals switch themselves off. In 2026 the events
+    file stopped at 07-Oct, and nothing said so.
+    """
+    if today is None:
+        today = today_ist()
+    horizon = today + timedelta(days=CALENDAR_LOOKAHEAD_DAYS)
+    out: List[str] = []
+
+    hols = set()
+    for s in get_nse_holidays() or set():
+        try:
+            hols.add(date.fromisoformat(str(s)[:10]))
+        except ValueError:
+            pass
+    for yr in sorted({today.year, horizon.year}):
+        n = sum(1 for d in hols if d.year == yr and d.weekday() < 5)
+        if n < CALENDAR_MIN_WEEKDAY_HOLIDAYS:
+            out.append(
+                f"nse_holidays.json lists only {n} weekday holiday(s) for {yr} "
+                f"(a full NSE year has 13-16). Load the NSE trading-holiday "
+                f"circular for {yr}: a missing holiday on a Tuesday moves "
+                f"that week's expiry and DTE."
+            )
+
+    events = get_high_impact_events() or {}
+    if not events:
+        out.append("high_impact_events.json is empty: every day runs as NORMAL.")
+        return out
+    last_any = max(events)
+    if last_any < horizon:
+        out.append(
+            f"high_impact_events.json ends {last_any.isoformat()}: no event "
+            f"day is labelled after it, so event sizing and event-day "
+            f"refusals are off. Add the coming dates."
+        )
+    else:
+        for src in _CALENDAR_EVENT_SOURCES:
+            dates = [d for d, desc in events.items() if src.lower() in str(desc).lower()]
+            if dates and max(dates) < horizon:
+                out.append(
+                    f"high_impact_events.json: last {src} date is "
+                    f"{max(dates).isoformat()}. Add the next published "
+                    f"{src} dates."
+                )
+    return out
+
+
 # ─────────────────────────────────────────────
 # EXPIRY CALENDAR
 # ─────────────────────────────────────────────

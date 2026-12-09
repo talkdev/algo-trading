@@ -23,6 +23,7 @@ from core import (
     # v7: per-trade console report + the fill-based entry credit
     TradeConsoleReporter, realised_entry_credit,
     check_order_route_ip,
+    calendar_coverage_warnings,
 )
 from data_engine import MarketDataEngine
 from regime_engine import RegimeEngine, merge_regime_into_signals
@@ -317,6 +318,19 @@ class MainEngine:
             self.logger.critical("prev_day_vix_close is missing at startup")
         else:
             self.logger.info(f"Yesterday VIX close = {pv_f:.2f}")
+
+        # The two hand-edited calendars end without notice; say so here.
+        try:
+            cal_warn = calendar_coverage_warnings(today_ist())
+        except Exception as exc:
+            cal_warn = [f"calendar coverage check failed: {type(exc).__name__}: {exc}"]
+        if cal_warn:
+            print("\n  " + "!" * 70)
+            print("  !!! CALENDAR COVERAGE")
+            for w in cal_warn:
+                print(f"  !!! {w}")
+                self.logger.warning(f"CALENDAR COVERAGE: {w}")
+            print("  " + "!" * 70 + "\n")
 
         try:
             open_pos = self.execution_engine._get_open_positions() or []
@@ -2640,12 +2654,20 @@ class MainEngine:
         # any chance to run - in live mode that is a forced flatten at the open
         # caused by nothing but the calendar. _last_cycle_ok_at existed for
         # exactly this and was never read; it is now maintained in run().
+        #
+        # The same holds for a process started this morning before the open:
+        # the launcher starts main.py at 08:00, __init__ stamps the clock
+        # then, and the pre-market wait completes no cycles by design. Every
+        # session opened with "no completed trading cycle for ~4480s" plus
+        # four CRITICAL force-exit lines at 09:15:00-09:15:16 (live 12-08,
+        # 12-09). Any stamp earlier than today's open, yesterday's or this
+        # morning's, now measures from the open.
         idle     = time_module.monotonic() - self._last_cycle_ok_mono
         last_ok  = self._last_cycle_ok_at
-        if last_ok is None or last_ok.date() != now_dt.date():
-            session_open = now_dt.replace(
-                hour=9, minute=15, second=0, microsecond=0
-            )
+        session_open = now_dt.replace(
+            hour=9, minute=15, second=0, microsecond=0
+        )
+        if last_ok is None or last_ok < session_open:
             idle = max(0.0, (now_dt - session_open).total_seconds())
         degrade  = self._watchdog_sec("feed_degrade_sec", 45.0)
         force    = self._watchdog_sec("feed_force_exit_sec", 120.0)

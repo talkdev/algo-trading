@@ -29,5 +29,40 @@
   "2026-09-11": "US CPI Data",
   "2026-09-14": "US FOMC Decision",
 
-  "2026-10-07": "RBI MPC Decision"
+  "2026-10-07": "RBI MPC Decision",
+  "2026-12-10": "US CPI Data",
+
+  "2027-01-13": "US CPI Data",
+  "2027-01-27": "US FOMC Decision",
+
+  "2027-02-01": "Union Budget 2027-28",
+  "2027-02-05": "RBI MPC Decision",
+  "2027-02-11": "US CPI Data",
+
+  "2027-03-10": "US CPI Data",
+  "2027-03-17": "US FOMC Decision",
+  "2027-03-31": "Indian Financial Year End",
+
+  "2027-04-13": "US CPI Data",
+  "2027-04-28": "US FOMC Decision",
+
+  "2027-05-12": "US CPI Data",
+
+  "2027-06-09": "US FOMC Decision",
+  "2027-06-10": "US CPI Data",
+
+  "2027-07-14": "US CPI Data",
+  "2027-07-28": "US FOMC Decision",
+
+  "2027-08-11": "US CPI Data",
+
+  "2027-09-14": "US CPI Data",
+  "2027-09-15": "US FOMC Decision",
+
+  "2027-10-14": "US CPI Data",
+
+  "2027-11-10": "US CPI Data",
+  "2027-11-17": "US FOMC Decision",
+
+  "2027-12-10": "US CPI Data"
 }

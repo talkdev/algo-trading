@@ -146,6 +146,14 @@ def preflight() -> dict:
                   f"{len(data)} entries, years {min(years)}-{max(years)}")
         except Exception as e:
             check(f"{label} calendar parses", False, str(e)[:70])
+    # Coverage of the weeks ahead, not only of the current year.
+    try:
+        from core import calendar_coverage_warnings as _ccw
+        _cw = _ccw()
+        check("calendars cover the next 45 days", not _cw,
+              "; ".join(_cw)[:160])
+    except Exception as e:
+        check("calendar coverage check runs", False, str(e)[:70])
 
     # A half-applied patch tree: every version marker that must be present.
     for marker in ("PATCH_V12", "PATCH_V13", "PATCH_V14"):
