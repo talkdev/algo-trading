@@ -538,16 +538,16 @@ class CalibrationEngine:
             rows = self.db.query(
                 "SELECT te.trading_date, te.strategy_name, te.actual_dte, "
                 "te.entry_time, te.day_move_used_at_entry, "
-                "tx.pnl_rupees, tx.exit_reason, tx.exit_time "
+                "tx.net_pnl_rupees AS pnl_rupees, tx.exit_reason, tx.exit_time "
                 "FROM trade_entries te "
                 "JOIN trade_exits tx ON te.position_id = tx.position_id "
-                "WHERE te.trading_date >= date('now', ?) "
+                "WHERE te.trading_date >= ? "
                 "ORDER BY te.entry_time DESC",
-                (f"-{int(lookback_days)} day",),
+                ((today_ist() - timedelta(days=int(lookback_days))).isoformat(),),
             )
             return rows or []
         except Exception as e:
-            self.logger.debug(f"closed_trades query: {e}")
+            self.logger.warning(f"  closed_trades query failed: {e}")
             return []
 
     def _life_w(self, dte: Any) -> float:
@@ -599,7 +599,9 @@ class CalibrationEngine:
         trades = self._closed_trades(60)
         base_e = self._life_weighted_expectancy(trades)
         stop_rate = self._stop_out_rate(trades)
-        fnr = float(state.phantom_false_negative_rate or 0.0) / 100.0
+        _fnr_raw = state.phantom_false_negative_rate
+        fnr_known = _fnr_raw is not None
+        fnr = float(_fnr_raw or 0.0) / 100.0
 
         n = len(trades)
         prior = NIFTY_2026_DEFAULTS
@@ -630,7 +632,7 @@ class CalibrationEngine:
 
         # High phantom FNR → accelerate regime confirm / shorten dwell /
         # lower fade & two_way release ADX so with-trend fires earlier
-        if fnr > 0.30:
+        if fnr_known and fnr > 0.30:
             state.regime_persistence_cycles = self._clamp_lever(
                 "regime_persistence_cycles",
                 self._shrink(1.0, prior.regime_persistence_cycles, max(n, 5)),
@@ -651,7 +653,7 @@ class CalibrationEngine:
                 "wide_or_trend_adx_floor",
                 self._shrink(22.0, prior.wide_or_trend_adx_floor, max(n, 5)),
             )
-        elif fnr < 0.10 and n >= 20:
+        elif fnr_known and fnr < 0.10 and n >= 20:
             # Low FNR: do not over-ease; keep modest persistence
             state.regime_persistence_cycles = self._clamp_lever(
                 "regime_persistence_cycles",
@@ -705,24 +707,40 @@ class CalibrationEngine:
         if len(vals) < 5:
             return
         arr = np.asarray(vals, dtype=float)
-        state.vix_p25 = float(np.percentile(arr, 25))
-        state.vix_p50 = float(np.percentile(arr, 50))
-        state.vix_p75 = float(np.percentile(arr, 75))
-        state.vix_p90 = float(np.percentile(arr, 90))
+        # One value per session (see _get_vix_values), shrunk toward the
+        # 2026 priors with the same floors as regime_engine's calibrator:
+        # a few calm sessions must not drag p90 down to ~12.
+        n = len(vals)
+        d = NIFTY_2026_DEFAULTS
+        for attr, q, floor in (
+            ("vix_p25", 25, 10.0), ("vix_p50", 50, 12.0),
+            ("vix_p75", 75, 15.0), ("vix_p90", 90, 20.0),
+        ):
+            est = self._shrink(float(np.percentile(arr, q)), float(getattr(d, attr)), n)
+            setattr(state, attr, max(est, floor))
 
     def _get_vix_values(self) -> List[float]:
         try:
+            # Session close VIX (last snapshot per date), latest 120 sessions.
             rows = self.db.query(
-                "SELECT vix FROM market_snapshots "
-                "WHERE vix IS NOT NULL AND vix > 5 AND vix < 90 "
-                "ORDER BY snapshot_time DESC LIMIT 5000"
+                "SELECT m.vix AS vix FROM market_snapshots m "
+                "JOIN (SELECT date, MAX(timestamp) AS ts FROM market_snapshots "
+                "      WHERE vix IS NOT NULL AND vix > 5 AND vix < 90 "
+                "      GROUP BY date ORDER BY date DESC LIMIT 120) last "
+                "ON m.date = last.date AND m.timestamp = last.ts"
             )
-            return [float(r["vix"]) for r in (rows or []) if r.get("vix") is not None]
+            vals = [float(r["vix"]) for r in (rows or []) if r.get("vix") is not None]
+            if vals:
+                return vals
+            raise LookupError("no market_snapshots vix")
         except Exception:
             try:
                 rows = self.db.query(
-                    "SELECT close_vix AS vix FROM vix_history "
-                    "WHERE close_vix IS NOT NULL ORDER BY date DESC LIMIT 120"
+                    "SELECT v.vix_value AS vix FROM vix_history v "
+                    "JOIN (SELECT date, MAX(timestamp) AS ts FROM vix_history "
+                    "      WHERE vix_value > 5 AND vix_value < 90 "
+                    "      GROUP BY date ORDER BY date DESC LIMIT 120) last "
+                    "ON v.date = last.date AND v.timestamp = last.ts"
                 )
                 return [
                     float(r["vix"]) for r in (rows or [])
@@ -734,15 +752,16 @@ class CalibrationEngine:
     def _tune_ranges(self, state: CalibrationState) -> None:
         try:
             rows = self.db.query(
-                "SELECT trading_date, "
+                "SELECT date AS trading_date, "
                 "MAX(spot) - MIN(spot) AS day_range "
                 "FROM market_snapshots "
-                "WHERE spot IS NOT NULL "
-                "GROUP BY trading_date "
+                "WHERE spot IS NOT NULL AND spot > 0 "
+                "GROUP BY date "
                 "HAVING day_range > 0 "
-                "ORDER BY trading_date DESC LIMIT 60"
+                "ORDER BY date DESC LIMIT 60"
             )
-        except Exception:
+        except Exception as e:
+            self.logger.warning(f"  ranges query failed: {e}")
             return
         buckets: Dict[str, List[float]] = {
             "monday": [], "tuesday": [], "wednesday": [],
@@ -770,14 +789,20 @@ class CalibrationEngine:
     def _tune_vrp_from_trades(self, state: CalibrationState) -> None:
         """VRP sell/fair from win-rate by VRP-at-entry buckets + shrink."""
         try:
+            # Column names follow the live schema: trade_entries stores
+            # entry_vrp_smoothed and trade_exits stores net_pnl_rupees. The
+            # old names (vrp_smoothed_at_entry / pnl_rupees) raised "no such
+            # column" on every run, so this tune never ran and the VRP sell
+            # bar was only ever moved by the phantom nudge below.
             rows = self.db.query(
-                "SELECT te.vrp_smoothed_at_entry AS vrp, tx.pnl_rupees AS pnl "
+                "SELECT te.entry_vrp_smoothed AS vrp, tx.net_pnl_rupees AS pnl "
                 "FROM trade_entries te "
                 "JOIN trade_exits tx ON te.position_id = tx.position_id "
-                "WHERE te.vrp_smoothed_at_entry IS NOT NULL "
+                "WHERE te.entry_vrp_smoothed IS NOT NULL "
                 "ORDER BY te.entry_time DESC LIMIT 200"
             )
-        except Exception:
+        except Exception as e:
+            self.logger.warning(f"  VRP-from-trades query failed: {e}")
             rows = []
         if not rows:
             return
@@ -815,12 +840,15 @@ class CalibrationEngine:
         """Day-of-week size from life-weighted day PnL — not DTE buckets."""
         try:
             rows = self.db.query(
-                "SELECT trading_date, SUM(pnl_rupees) AS day_pnl "
-                "FROM trade_exits "
-                "GROUP BY trading_date "
-                "ORDER BY trading_date DESC LIMIT 60"
+                "SELECT te.trading_date AS trading_date, "
+                "SUM(tx.net_pnl_rupees) AS day_pnl "
+                "FROM trade_entries te "
+                "JOIN trade_exits tx ON te.position_id = tx.position_id "
+                "GROUP BY te.trading_date "
+                "ORDER BY te.trading_date DESC LIMIT 60"
             )
-        except Exception:
+        except Exception as e:
+            self.logger.warning(f"  day-size query failed: {e}")
             return
         buckets: Dict[str, List[float]] = {
             "monday": [], "tuesday": [], "wednesday": [],
@@ -869,48 +897,76 @@ class CalibrationEngine:
             )
 
     def _tune_positioning(self, state: CalibrationState) -> None:
+        # Same inputs and bounds as regime_engine's own positioning
+        # calibrator: the classifier compares these thresholds against
+        # snapshot pcr and skew_ratio (put/call IV ratio, ~0.9-1.2), not
+        # skew_otm (a signed spread around 0).
         try:
             rows = self.db.query(
-                "SELECT pcr, oi_call_change_pct, oi_put_change_pct, skew_otm "
+                "SELECT pcr, skew_ratio "
                 "FROM market_snapshots "
-                "WHERE pcr IS NOT NULL "
-                "ORDER BY snapshot_time DESC LIMIT 2000"
+                "WHERE pcr IS NOT NULL OR skew_ratio IS NOT NULL "
+                "ORDER BY timestamp DESC LIMIT 2000"
             )
-        except Exception:
+        except Exception as e:
+            self.logger.warning(f"  positioning query failed: {e}")
             return
         if not rows or len(rows) < 20:
             return
-        pcrs = [float(r["pcr"]) for r in rows if r.get("pcr") is not None]
-        if len(pcrs) >= 20:
-            state.pcr_bullish_threshold = self._shrink(
-                float(np.percentile(pcrs, 25)), 0.72, len(pcrs)
-            )
-            state.pcr_bearish_threshold = self._shrink(
-                float(np.percentile(pcrs, 75)), 1.28, len(pcrs)
-            )
-            if state.pcr_bullish_threshold >= state.pcr_bearish_threshold:
-                state.pcr_bullish_threshold = 0.72
-                state.pcr_bearish_threshold = 1.28
-        skews = [
-            float(r["skew_otm"]) for r in rows
-            if r.get("skew_otm") is not None
+        pcrs = [
+            float(r["pcr"]) for r in rows
+            if r.get("pcr") is not None and 0.3 < float(r["pcr"]) < 4.0
         ]
-        if len(skews) >= 15:
-            state.skew_bullish_threshold = self._shrink(
-                float(np.percentile(skews, 20)), 0.95, len(skews)
-            )
-            state.skew_bearish_threshold = self._shrink(
-                float(np.percentile(skews, 80)), 3.0, len(skews)
-            )
+        if len(pcrs) >= 20:
+            bull = self._shrink(float(np.percentile(pcrs, 25)), 0.72, len(pcrs))
+            bear = self._shrink(float(np.percentile(pcrs, 75)), 1.28, len(pcrs))
+            state.pcr_bullish_threshold = max(min(bull, 0.85), 0.55)
+            state.pcr_bearish_threshold = max(min(bear, 1.60), 1.10)
+        skews = [
+            float(r["skew_ratio"]) for r in rows
+            if r.get("skew_ratio") is not None and 0.5 < float(r["skew_ratio"]) < 3.0
+        ]
+        if len(skews) >= 30:
+            bear_s = self._shrink(float(np.percentile(skews, 75)), 3.0, len(skews))
+            bull_s = self._shrink(float(np.percentile(skews, 25)), 0.95, len(skews))
+            state.skew_bearish_threshold = max(bear_s, 1.5)
+            state.skew_bullish_threshold = min(bull_s, 1.1)
 
     def _tune_from_phantoms(self, state: CalibrationState) -> None:
+        # get_phantom_false_negative_rate returns 0.0 both for "no phantoms
+        # recorded" and for "0% of phantoms would have won". With an empty
+        # phantom_trades table (long-only mode records none) the old code
+        # read that as a perfect gate and raised vrp_sell_threshold +0.10
+        # on EVERY recalibration (hourly): 2.22 -> 4.0 clamp on 2026-11-02/03
+        # with no new trading day in between. No sample = no evidence.
+        try:
+            _cut = (today_ist() - timedelta(days=20)).isoformat()
+            _row = self.db.query_one(
+                "SELECT COUNT(*) AS n FROM phantom_trades WHERE trading_date >= ?",
+                (_cut,),
+            )
+            n_ph = int((_row or {}).get("n") or 0)
+        except Exception:
+            n_ph = 0
+        if n_ph <= 0:
+            state.phantom_false_negative_rate = None
+            return
         try:
             fnr = self.db.get_phantom_false_negative_rate(days=20)
         except Exception:
             fnr = None
         if fnr is None:
+            state.phantom_false_negative_rate = None
             return
         state.phantom_false_negative_rate = float(fnr)
+        # The nudge steps from the value carried over from the previous run,
+        # so applying it on every (hourly) run compounds. Step at most once
+        # per new trading day of evidence.
+        _prev = getattr(self, "_state", None)
+        if _prev is not None and int(getattr(_prev, "n_trading_days", -1) or -1) == int(
+            state.n_trading_days or 0
+        ):
+            return
         # Soft VRP nudge from FNR (same economics as before, no DTE costume)
         if fnr > 30.0:
             state.vrp_sell_threshold = self._clamp_lever(
@@ -1163,8 +1219,9 @@ class CalibrationEngine:
                 (trading_date,),
             )
             trades = self.db.query(
-                "SELECT te.entry_time, te.final_regime_at_entry, tx.pnl_rupees, "
-                "CASE WHEN tx.pnl_rupees > 0 THEN 'WIN' ELSE 'LOSS' END AS result "
+                "SELECT te.entry_time, te.final_regime_at_entry, "
+                "tx.net_pnl_rupees AS pnl_rupees, "
+                "CASE WHEN tx.net_pnl_rupees > 0 THEN 'WIN' ELSE 'LOSS' END AS result "
                 "FROM trade_entries te "
                 "JOIN trade_exits tx ON te.position_id = tx.position_id "
                 "WHERE te.trading_date=?",
@@ -1196,8 +1253,8 @@ class CalibrationEngine:
         try:
             rows = self.db.query(
                 "SELECT spot FROM market_snapshots "
-                "WHERE trading_date=? AND snapshot_time >= ? "
-                "ORDER BY snapshot_time ASC LIMIT 1",
+                "WHERE date=? AND timestamp >= ? "
+                "ORDER BY timestamp ASC LIMIT 1",
                 (trading_date, decision.get("decision_time")),
             )
             # Prefer a row ~2h later if timestamps allow; else skip
