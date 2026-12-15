@@ -31,10 +31,12 @@ echo ===== %date% %time% =====
 echo Working dir: %CD%
 echo User: %USERNAME%  Session interactive — leave this window open to monitor.
 
-"%PY%" -c "from datetime import date; from core import ExpiryCalendar; import sys; d=date.today(); sys.exit(2 if ExpiryCalendar.is_holiday(d) else 0)"
+"%PY%" -c "import sys; from core import ExpiryCalendar, today_ist; d=today_ist(); r=ExpiryCalendar.non_trading_reason(d); print(d, r); sys.exit(2 if r else 0)"
 if errorlevel 2 (
-  echo NSE holiday — skipping upstox_token.py and main.py
-  goto :cleanup
+  echo Not a trading day - skipping upstox_token.py and main.py
+  del "%LOCK%" >nul 2>&1
+  timeout /t 30 >nul
+  exit /b 0
 )
 if errorlevel 1 (
   echo Holiday check failed — aborting

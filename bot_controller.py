@@ -228,6 +228,27 @@ async def set_env(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --------------- Process Management ---------------
 
+def non_trading_reason_today() -> str:
+    """'' on an NSE trading day, else why not (weekday name or the
+    nse_holidays.json description). Mirrors core.ExpiryCalendar without
+    importing the engine into the bot."""
+    import json
+    from datetime import datetime, timedelta, timezone
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    if today.weekday() >= 5:
+        return today.strftime("%A")
+    try:
+        with open(os.path.join(BASE_DIR, "nse_holidays.json"), "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return ""  # unreadable calendar: main.py runs its own check
+    key = today.isoformat()
+    if isinstance(raw, dict) and key in raw:
+        return str(raw[key] or "NSE holiday")
+    if isinstance(raw, list) and key in raw:
+        return "NSE holiday"
+    return ""
+
 async def run_algo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
@@ -239,6 +260,14 @@ async def run_algo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not os.path.exists(TARGET_SCRIPT):
         await update.message.reply_text(f"❌ Script not found: `{TARGET_SCRIPT}`", parse_mode="Markdown")
+        return
+
+    closed = non_trading_reason_today()
+    if closed:
+        await update.message.reply_text(
+            f"🛑 Not starting `main.py`: today is not a trading day ({closed}).\n"
+            f"If the market is open, remove today's date from `nse_holidays.json`.",
+            parse_mode="Markdown")
         return
 
     try:

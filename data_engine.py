@@ -26,6 +26,7 @@ from core import (
     get_nse_holidays, get_high_impact_events,
     vrp_anomaly_limit, VRP_RV_DEAD_PCT,
     by_dte, dte_blend,
+    contract_lot_size, set_config_lot_size, AlertNotifier,
 )
 
 
@@ -3003,6 +3004,59 @@ class MarketDataEngine:
     # EXPIRY DISCOVERY
     # ─────────────────────────────────────────────────────────────────────
 
+    def _sync_lot_size(self, contracts: list, expiry: date) -> None:
+        """Adopt the lot size the broker lists for the series being traded.
+
+        NIFTY_LOT_SIZE in env.txt is only the starting value: NSE revises lot
+        sizes from time to time, per series, and an order whose quantity is
+        not a multiple of the contract's lot is rejected (or, if the lot
+        shrank, oversized). The size is changed only while the book is flat -
+        open positions were sized, costed and stopped on the old lot and keep
+        it until they close - and ExecutionEngine refuses new entries while
+        the two disagree. No-op when the contract list has no lot_size
+        (replay/backtest), so historical runs keep the configured size.
+        """
+        self._lot_size_checked = True
+        broker = contract_lot_size(contracts, expiry)
+        if broker is None:
+            return
+        self.state["broker_lot_size"]   = broker
+        self.state["broker_lot_expiry"] = expiry.isoformat()
+        current = int(getattr(self.config, "lot_size", 0) or 0)
+        if broker == current:
+            return
+        try:
+            open_n = int((self.db.query(
+                "SELECT COUNT(*) AS n FROM positions "
+                "WHERE status IN ('OPEN','PENDING_ENTRY')"
+            ) or [{"n": 0}])[0]["n"] or 0)
+        except Exception:
+            open_n = 1   # cannot tell: treat as not flat
+        if open_n:
+            key = (broker, current)
+            if getattr(self, "_lot_size_deferred", None) != key:
+                self._lot_size_deferred = key
+                self.logger.critical(
+                    f"LOT SIZE: broker lists {broker} units/lot for the "
+                    f"{expiry} series, engine uses {current}. {open_n} open "
+                    f"position(s) keep {current}; new entries are refused "
+                    f"until the book is flat, then {broker} is adopted."
+                )
+            return
+        set_config_lot_size(self.config, broker)
+        self._lot_size_deferred = None
+        msg = (
+            f"LOT SIZE CHANGED: broker lists {broker} units/lot for the NIFTY "
+            f"{expiry} series (was {current}). The engine now sizes with "
+            f"{broker} (restarts re-read it from the broker). Update "
+            f"NIFTY_LOT_SIZE={broker} in env.txt when convenient."
+        )
+        self.logger.critical(msg)
+        try:
+            AlertNotifier(self.config, self.logger).send(msg, level="CRITICAL")
+        except Exception:
+            pass
+
     def _get_active_expiry(self) -> Tuple[Optional[date], Optional[int]]:
         """
         Discover the active NIFTY weekly expiry date and DTE.
@@ -3014,6 +3068,14 @@ class MarketDataEngine:
         last_checked   = self.state.get("expiry_last_checked")
         cached_expiry  = self.state.get("actual_expiry")
         should_refresh = cached_expiry is None
+        # The broker lot size lives only in this process's Config (env.txt
+        # is the fallback), so a restart must read the contract list once
+        # even when the cached expiry is still inside its TTL.
+        # While a lot change waits for the book to go flat, re-read every
+        # cycle so entries resume as soon as it is adopted.
+        if (not getattr(self, "_lot_size_checked", False)
+                or getattr(self, "_lot_size_deferred", None)):
+            should_refresh = True
 
         if last_checked and not should_refresh:
             try:
@@ -3122,6 +3184,7 @@ class MarketDataEngine:
                         if _in_cap:
                             expiry = _in_cap[0][1]
                     expiry_dte = _trading_dte(expiry)
+                    self._sync_lot_size(contracts, expiry)
                     self.state["actual_expiry"]       = expiry.isoformat()
                     self.state["actual_dte"]          = expiry_dte
                     self.state["expiry_last_checked"] = now_ist().isoformat()

@@ -451,6 +451,18 @@ def get_nse_holidays() -> set:
     return _NSE_HOLIDAYS_CACHE
 
 
+def nse_holiday_name(d: date) -> str:
+    """Description of d in nse_holidays.json ('' if unlisted or the file is a
+    bare list). Used only for messages - is_holiday() decides closures."""
+    try:
+        raw = json.loads(DEFAULT_HOLIDAYS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if isinstance(raw, dict):
+        return str(raw.get(d.isoformat(), "") or "")
+    return ""
+
+
 def get_high_impact_events() -> Dict[date, str]:
     """Load high-impact events, refreshing when the JSON file changes.
 
@@ -554,6 +566,20 @@ class ExpiryCalendar:
         if d.weekday() >= 5:
             return True
         return d.isoformat() in get_nse_holidays()
+
+    @classmethod
+    def non_trading_reason(cls, d: Optional[date] = None) -> str:
+        """'' on a trading day, else why the market is shut: the weekday
+        name for a weekend, the nse_holidays.json description for a holiday.
+        Same rule as is_holiday(); the launchers and main.py use it to
+        refuse to start on a closed day."""
+        if d is None:
+            d = today_ist()
+        if d.weekday() >= 5:
+            return d.strftime("%A")
+        if d.isoformat() in get_nse_holidays():
+            return nse_holiday_name(d) or "NSE holiday"
+        return ""
 
     @classmethod
     def is_event_day(cls, d: Optional[date] = None) -> str:
@@ -1750,6 +1776,43 @@ class Config:
 # ─────────────────────────────────────────────
 # CONFIG LOADER
 # ─────────────────────────────────────────────
+
+def contract_lot_size(contracts, expiry) -> Optional[int]:
+    """Lot size the broker lists for one expiry's option contracts.
+
+    None when no contract of that expiry carries a positive lot_size (the
+    replay stub lists bare expiries) or when the series lists more than one
+    size - in both cases the configured size is kept. NSE applies a revised
+    lot size per series (the 75->65 change started with the Jan-2026
+    contracts while December's ran out on 75), so the size must come from
+    the series actually traded, not from any contract in the list.
+    """
+    want = str(expiry)[:10]
+    sizes = set()
+    for c in contracts or []:
+        if not isinstance(c, dict) or str(c.get("expiry") or "")[:10] != want:
+            continue
+        try:
+            n = int(float(c.get("lot_size") or 0))
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            sizes.add(n)
+    return sizes.pop() if len(sizes) == 1 else None
+
+
+def set_config_lot_size(config: "Config", lot_size: int) -> int:
+    """Change lot_size on the shared Config in place; returns the old value.
+
+    Config is frozen and one instance is shared by every engine, which all
+    read config.lot_size directly, so an in-place change reaches every
+    sizing, cost and P&L path at once. Only the broker lot-size sync in
+    data_engine should call this.
+    """
+    old = int(getattr(config, "lot_size", 0) or 0)
+    object.__setattr__(config, "lot_size", int(lot_size))
+    return old
+
 
 def load_config(env_file: Path = ENV_FILE) -> Config:
     """

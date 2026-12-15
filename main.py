@@ -359,12 +359,12 @@ class MainEngine:
         )
 
     def _verify_lot_size(self) -> None:
-        """Log lot size verification reminder."""
+        """Log the starting lot size; the broker's value replaces it."""
         self.logger.info(
-            f"Lot size configured as {self.config.lot_size} units/lot. "
-            f"MANUALLY VERIFY against current NSE NIFTY contract spec "
-            f"and broker instrument master before live trading. "
-            f"As of the Jan-2026 series, NIFTY 50 lot size = 65 units."
+            f"Lot size starts at {self.config.lot_size} units/lot "
+            f"(NIFTY_LOT_SIZE). The first expiry discovery replaces it with "
+            f"the lot size Upstox lists for the traded series, before any "
+            f"entry; a change is logged as LOT SIZE CHANGED and alerted."
         )
 
     def _validate_session_state_integrity(self) -> None:
@@ -421,9 +421,11 @@ class MainEngine:
                 # day-start (the old self-test / phantom-stop dent).
                 if cur_cap < start_cap - 0.5:
                     self.logger.warning(
-                        f"Session state integrity: current_capital={cur_cap:.0f} "
-                        f"below start {start_cap:.0f} with zero positions/pnl "
-                        f"— restoring {start_cap:.0f}"
+                        f"Session state integrity: saved current_capital="
+                        f"{cur_cap:.0f} is below starting capital {start_cap:.0f} "
+                        f"with no positions or P&L today — set to {start_cap:.0f} "
+                        f"only until the prior-day capital carry-forward (next "
+                        f"lines) applies the real figure"
                     )
                     state["current_capital"] = start_cap
         real_stops = real_streak  # halt logic below still uses streak
@@ -2844,6 +2846,28 @@ class MainEngine:
         """
         self._print_startup_banner()
 
+        # ── Non-trading day: do not start at all ──────────────────────────
+        # The scheduled launchers already skip weekends and nse_holidays.json
+        # dates; this covers a manual start or Telegram /run. Started on a
+        # closed day, the loop used to sleep through it and carry on into
+        # the next session without that morning's token refresh.
+        if not self.replay_mode:
+            _today = today_ist()
+            _closed = ExpiryCalendar.non_trading_reason(_today)
+            if _closed:
+                _next = ExpiryCalendar.get_next_trading_day(_today)
+                _msg = (
+                    f"{_today.isoformat()} is not a trading day ({_closed}); "
+                    f"next trading day {_next}"
+                )
+                self.logger.warning(
+                    f"NOT STARTING: {_msg}. If the market is open today, "
+                    f"remove the date from nse_holidays.json."
+                )
+                self._telegram_notify_start_failed(_msg)
+                self.db.close()
+                return
+
         # ── Token validation ──────────────────────────────────────────────
         if not self.config.upstox_access_token:
             self.logger.error(
@@ -2967,14 +2991,18 @@ class MainEngine:
                 self._telegram_heartbeat()
 
                 # ── Holiday check ─────────────────────────────────────────
+                # Reached only if the process ran past midnight into a closed
+                # day. Stop rather than sleep through it: the 08:00 launcher
+                # starts the next session with a fresh token.
                 if ExpiryCalendar.is_holiday(today_ist()):
                     next_day = ExpiryCalendar.get_next_trading_day(today_ist())
-                    self.logger.info(
-                        f"Non-trading day ({today_ist().strftime('%A %Y-%m-%d')}). "
-                        f"Next trading day: {next_day}. Sleeping 300s."
+                    self.logger.warning(
+                        f"Non-trading day ({today_ist().strftime('%A %Y-%m-%d')}: "
+                        f"{ExpiryCalendar.non_trading_reason(today_ist())}). "
+                        f"Next trading day: {next_day}. Stopping."
                     )
-                    self._sleep(300)
-                    continue
+                    self.running = False
+                    break
 
                 # ── Pre-market wait ───────────────────────────────────────
                 if current_time < dtime(9, 15):

@@ -84,6 +84,7 @@ if (Test-LockAlive) {
 Set-Content -LiteralPath $Lock -Value "$(Get-Date -Format o) pid=$PID" -Encoding ascii
 
 $code = 0
+$skipped = $false
 try {
     Write-Host "===== $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ====="
     Write-Host "Working dir: $WorkDir"
@@ -92,12 +93,16 @@ try {
     Write-Host "Leave this window open to monitor the session."
     Write-Host ""
 
-    $pyHoliday = 'from datetime import date; from core import ExpiryCalendar; import sys; d=date.today(); sys.exit(2 if ExpiryCalendar.is_holiday(d) else 0)'
-    & $Py -c $pyHoliday
+    # Exit 2 = closed today (weekend or nse_holidays.json, IST date); prints
+    # "<date> <reason>". No double quotes: PowerShell 5.1 mangles them in
+    # native-command arguments.
+    $pyHoliday = 'import sys; from core import ExpiryCalendar, today_ist; d=today_ist(); r=ExpiryCalendar.non_trading_reason(d); print(d, r); sys.exit(2 if r else 0)'
+    $holidayOut = (& $Py -c $pyHoliday | Select-Object -Last 1)
     $holidayCode = $LASTEXITCODE
     if ($holidayCode -eq 2) {
-        Write-Host "Weekend or NSE holiday (nse_holidays.json) - not starting the engine."
-        Write-LaunchLog "SKIP holiday/weekend"
+        Write-Host "Not a trading day: $holidayOut - not starting the engine."
+        Write-LaunchLog "SKIP non-trading day: $holidayOut"
+        $skipped = $true
         $code = 0
     }
     elseif ($holidayCode -ne 0) {
@@ -187,9 +192,15 @@ finally {
     Unlock
 }
 
-Write-Host ""
-Write-Host "Done. Window stays open 10 minutes for review, then closes."
 Write-LaunchLog "Launcher end code=$code"
+Write-Host ""
+if ($skipped) {
+    # Nothing ran on a closed day: close quickly instead of the 10-min hold.
+    Write-Host "Done. Window closes in 30 seconds."
+    Start-Sleep -Seconds 30
+    exit $code
+}
+Write-Host "Done. Window stays open 10 minutes for review, then closes."
 # Timed hold: keeps output readable without leaving the Scheduled Task Running overnight.
 Start-Sleep -Seconds 600
 exit $code

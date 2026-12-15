@@ -2280,6 +2280,26 @@ class ExecutionEngine:
         filled_legs: List[dict] = []
         now = now_ist()
 
+        # Lot-size guard: the broker lists a different lot for the traded
+        # series than the engine is sizing with (adoption waits for a flat
+        # book - data_engine._sync_lot_size). Every leg would go out with the
+        # wrong quantity, so refuse before any row or order exists.
+        try:
+            _broker_lot = int(
+                (getattr(self.market_engine, "state", {}) or {})
+                .get("broker_lot_size") or 0
+            )
+        except (TypeError, ValueError):
+            _broker_lot = 0
+        _cfg_lot = int(getattr(self.config, "lot_size", 0) or 0)
+        if _broker_lot > 0 and _broker_lot != _cfg_lot:
+            self.logger.error(
+                f"Entry refused: broker lot size {_broker_lot} != engine lot "
+                f"size {_cfg_lot} for {params.get('strategy_name')} "
+                f"(waiting for a flat book to adopt {_broker_lot})"
+            )
+            return None
+
         # Replay live-parity: refuse paper fills at timestamps where the
         # live book recorded ABORTED for this strategy (e.g. Oct1 BPS RMS).
         _mirror = getattr(self, "abort_mirror", None)
